@@ -49,7 +49,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Setup Rust
@@ -71,6 +71,9 @@ jobs:
           node --check src/main.js
           node --check src/db.js
           node --check src/i18n.js
+
+      - name: Run database tests
+        run: npm test
 
       - name: Set app version from the release input
         if: ${{ github.event.inputs.version != '' }}

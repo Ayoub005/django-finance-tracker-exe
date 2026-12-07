@@ -75,6 +75,17 @@ export async function initDB() {
   console.log("[SQLite] finance.db initialized and tables are ready.");
 }
 
+// The UI may still hold a temporary "local_N" id for a row that has since been
+// uploaded (it got a server_id in the background). Resolve it, so deletes and
+// restores of that row are sent to the server instead of only changing this computer.
+async function resolveRowId(table, id) {
+  if (!String(id).startsWith("local_")) return { localId: null, serverId: Number(id) };
+  const localId = Number(String(id).replace("local_", ""));
+  const rows = await select(`SELECT server_id FROM ${table} WHERE local_id = $1`, [localId]);
+  const serverId = rows[0] && rows[0].server_id ? Number(rows[0].server_id) : null;
+  return { localId, serverId };
+}
+
 // ==================== 2. EXPENSE HELPERS ====================
 export async function cacheExpensesFromServer(serverExpenses) {
   for (const exp of serverExpenses) {
@@ -178,40 +189,40 @@ export async function addLocalExpense(exp, syncStatus = "pending_create", server
 
 // Soft-delete -> moves to Recycle Bin (is_deleted = 1)
 export async function markLocalExpenseDeleted(id) {
-  if (String(id).startsWith("local_")) {
-    const localId = Number(String(id).replace("local_", ""));
-    await execute(`UPDATE expenses SET is_deleted = 1 WHERE local_id = $1`, [localId]);
-  } else {
+  const { localId, serverId } = await resolveRowId("expenses", id);
+  if (serverId) {
     await execute(
       `UPDATE expenses SET is_deleted = 1, sync_status = 'pending_delete' WHERE server_id = $1`,
-      [Number(id)]
+      [serverId]
     );
+  } else {
+    await execute(`UPDATE expenses SET is_deleted = 1 WHERE local_id = $1`, [localId]);
   }
 }
 
 // Restore from Recycle Bin -> back to Dashboard (is_deleted = 0)
 export async function restoreLocalExpense(id) {
-  if (String(id).startsWith("local_")) {
-    const localId = Number(String(id).replace("local_", ""));
-    await execute(`UPDATE expenses SET is_deleted = 0 WHERE local_id = $1`, [localId]);
-  } else {
+  const { localId, serverId } = await resolveRowId("expenses", id);
+  if (serverId) {
     await execute(
       `UPDATE expenses SET is_deleted = 0, sync_status = 'pending_restore' WHERE server_id = $1`,
-      [Number(id)]
+      [serverId]
     );
+  } else {
+    await execute(`UPDATE expenses SET is_deleted = 0 WHERE local_id = $1`, [localId]);
   }
 }
 
 // Permanent delete -> hides immediately (is_deleted = 2) and queues server DELETE
 export async function permanentlyDeleteLocalExpense(id) {
-  if (String(id).startsWith("local_")) {
-    const localId = Number(String(id).replace("local_", ""));
-    await execute(`DELETE FROM expenses WHERE local_id = $1`, [localId]);
-  } else {
+  const { localId, serverId } = await resolveRowId("expenses", id);
+  if (serverId) {
     await execute(
       `UPDATE expenses SET is_deleted = 2, sync_status = 'pending_permanent_delete' WHERE server_id = $1`,
-      [Number(id)]
+      [serverId]
     );
+  } else {
+    await execute(`DELETE FROM expenses WHERE local_id = $1`, [localId]);
   }
 }
 
@@ -346,40 +357,40 @@ export async function addLocalLedger(ledger, syncStatus = "pending_create", serv
 
 // Soft-delete -> moves Agreement to Recycle Bin (is_deleted = 1)
 export async function markLocalLedgerDeleted(id) {
-  if (String(id).startsWith("local_")) {
-    const localId = Number(String(id).replace("local_", ""));
-    await execute(`UPDATE ledgers SET is_deleted = 1 WHERE local_id = $1`, [localId]);
-  } else {
+  const { localId, serverId } = await resolveRowId("ledgers", id);
+  if (serverId) {
     await execute(
       `UPDATE ledgers SET is_deleted = 1, sync_status = 'pending_delete' WHERE server_id = $1`,
-      [Number(id)]
+      [serverId]
     );
+  } else {
+    await execute(`UPDATE ledgers SET is_deleted = 1 WHERE local_id = $1`, [localId]);
   }
 }
 
 // Restore Agreement from Recycle Bin -> back to Trust Vault (is_deleted = 0)
 export async function restoreLocalLedger(id) {
-  if (String(id).startsWith("local_")) {
-    const localId = Number(String(id).replace("local_", ""));
-    await execute(`UPDATE ledgers SET is_deleted = 0 WHERE local_id = $1`, [localId]);
-  } else {
+  const { localId, serverId } = await resolveRowId("ledgers", id);
+  if (serverId) {
     await execute(
       `UPDATE ledgers SET is_deleted = 0, sync_status = 'pending_restore' WHERE server_id = $1`,
-      [Number(id)]
+      [serverId]
     );
+  } else {
+    await execute(`UPDATE ledgers SET is_deleted = 0 WHERE local_id = $1`, [localId]);
   }
 }
 
 // Permanent delete -> hides immediately (is_deleted = 2) and queues server DELETE
 export async function permanentlyDeleteLocalLedger(id) {
-  if (String(id).startsWith("local_")) {
-    const localId = Number(String(id).replace("local_", ""));
-    await execute(`DELETE FROM ledgers WHERE local_id = $1`, [localId]);
-  } else {
+  const { localId, serverId } = await resolveRowId("ledgers", id);
+  if (serverId) {
     await execute(
       `UPDATE ledgers SET is_deleted = 2, sync_status = 'pending_permanent_delete' WHERE server_id = $1`,
-      [Number(id)]
+      [serverId]
     );
+  } else {
+    await execute(`DELETE FROM ledgers WHERE local_id = $1`, [localId]);
   }
 }
 

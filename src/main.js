@@ -3085,16 +3085,33 @@ function closeCommandPalette() {
   }, 180);
 }
 
+// "food" -> "Food & Dining", "transport" -> "Transportation", "dining" -> "Food & Dining".
+// Matches the user's own categories (exact, then start of name, then start of any word);
+// anything unknown goes to "General" instead of silently creating a new category.
+function resolveQuickLogCategory(raw) {
+  const q = String(raw || "").trim().toLowerCase();
+  if (!q) return "General";
+  const names = getCategories().map((c) => c.name);
+  return (
+    names.find((n) => n.toLowerCase() === q) ||
+    names.find((n) => n.toLowerCase().startsWith(q)) ||
+    names.find((n) => n.toLowerCase().split(/[\s&,./-]+/).some((w) => w && w.startsWith(q))) ||
+    "General"
+  );
+}
+
+const QUICK_LOG_PAYMENTS = { wechat: "WeChat Pay", alipay: "Alipay", card: "Bank Card", bank: "Bank Card", cash: "Cash" };
+function resolveQuickLogPayment(raw) {
+  return QUICK_LOG_PAYMENTS[String(raw || "cash").toLowerCase()] || "Cash";
+}
+
 async function runQuickLogCommand(rawText) {
   const parts = rawText.trim().split(/\s+/);
   const amount = parseFloat(parts[1]);
   if (isNaN(amount) || amount <= 0) return false;
 
-  const rawCat = parts[2] || "General";
-  const category = rawCat.charAt(0).toUpperCase() + rawCat.slice(1);
-  const rawPay = (parts[3] || "Cash").toLowerCase();
-  const paymentMap = { wechat: "WeChat Pay", alipay: "Alipay", card: "Bank Card", bank: "Bank Card", cash: "Cash" };
-  const paymentMethod = paymentMap[rawPay] || "Cash";
+  const category = resolveQuickLogCategory(parts[2]);
+  const paymentMethod = resolveQuickLogPayment(parts[3]);
 
   const currency = localStorage.getItem("default_currency") || "CNY";
   const approxCny = amount / (RATES_FROM_CNY[currency] || 1);
@@ -3157,14 +3174,14 @@ function renderCommandList(query) {
     const parts = query.trim().split(/\s+/);
     const amt = parseFloat(parts[1]);
     const hasValidAmt = !isNaN(amt) && amt > 0;
-    const cat = parts[2] ? parts[2].charAt(0).toUpperCase() + parts[2].slice(1) : "General";
-    const pay = parts[3] || "Cash";
+    const cat = resolveQuickLogCategory(parts[2]);
+    const pay = resolveQuickLogPayment(parts[3]);
 
     list.innerHTML = `
       <div data-cmd-selectable="true" id="cmd-quick-log" class="px-3.5 py-3 rounded-xl border border-cyan-500/35 bg-cyan-500/15 text-cyan-600 dark:text-cyan-300 flex items-center justify-between gap-3 ${hasValidAmt ? "cursor-pointer" : "opacity-85"}">
         <div class="min-w-0">
-          <div class="font-extrabold text-sm truncate" dir="ltr">new ${parts[1] || "&lt;amt&gt;"} ${parts[2] || "&lt;cat&gt;"} ${parts[3] || "[method]"}</div>
-          <div class="text-[11px] opacity-80 mt-0.5">${hasValidAmt ? `${sym}${amt} ${curr} · ${cat} · ${pay}` : t("cmd_syntax_new")}</div>
+          <div class="font-extrabold text-sm truncate" dir="ltr">new ${escapeHtml(parts[1] || "<amt>")} ${escapeHtml(parts[2] || "<cat>")} ${escapeHtml(parts[3] || "[method]")}</div>
+          <div class="text-[11px] opacity-80 mt-0.5">${hasValidAmt ? `${sym}${amt} ${curr} · ${escapeHtml(cat)} · ${escapeHtml(pay)}` : t("cmd_syntax_new")}</div>
         </div>
         <span class="text-[11px] font-extrabold px-2 py-0.5 rounded bg-cyan-500/20 flex-shrink-0">${hasValidAmt ? "Enter" : "Syntax"}</span>
       </div>`;
