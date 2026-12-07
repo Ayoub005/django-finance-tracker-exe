@@ -35,6 +35,16 @@ npm run tauri dev      # run the app
 npm run tauri build    # build an installer for this OS
 ```
 
-Requires Node 20+ and Rust (stable). Installers for Windows (`.exe`/`.msi`) and macOS
-(`.dmg`, Apple Silicon and Intel) are built automatically by GitHub Actions on every push
-to `main`. Download them from the workflow run's **Artifacts**.
+Requires Node 20+ and Rust (stable).
+
+## Publishing a new version
+
+1. On GitHub, open **Actions → Build desktop app → Run workflow**.
+2. Type the new version (for example `1.0.1`) and click **Run workflow**.
+3. About 15 minutes later a new **Release** appears with three installers:
+   `FinanceTracker-Windows-Setup.exe`, `FinanceTracker-macOS-AppleSilicon.dmg` and
+   `FinanceTracker-macOS-Intel.dmg`.
+
+The website's Download page always links to the newest release, so nothing else needs
+changing. Every push to `main` also builds the installers (as workflow artifacts)
+without publishing them.

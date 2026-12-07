@@ -1,10 +1,22 @@
 name: Build desktop app
 
+# - Every push to main: builds the installers and keeps them as workflow artifacts.
+# - "Run workflow" (Actions tab) with a version like 1.0.1: builds AND publishes a
+#   GitHub Release. The website's Download page always links to the latest release.
+
 on:
-  workflow_dispatch:
   push:
     branches:
       - main
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to publish as a release (for example 1.0.1). Leave empty to only build."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -17,17 +29,18 @@ jobs:
           - name: windows
             os: windows-latest
             target: x86_64-pc-windows-msvc
-            bundle: |
-              src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
-              src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+            source: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            asset: FinanceTracker-Windows-Setup.exe
           - name: macos-apple-silicon
             os: macos-latest
             target: aarch64-apple-darwin
-            bundle: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+            source: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+            asset: FinanceTracker-macOS-AppleSilicon.dmg
           - name: macos-intel
             os: macos-latest
             target: x86_64-apple-darwin
-            bundle: src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
+            source: src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
+            asset: FinanceTracker-macOS-Intel.dmg
 
     steps:
       - name: Checkout repository
@@ -59,12 +72,53 @@ jobs:
           node --check src/db.js
           node --check src/i18n.js
 
+      - name: Set app version from the release input
+        if: ${{ github.event.inputs.version != '' }}
+        shell: bash
+        run: |
+          VERSION="${{ github.event.inputs.version }}"
+          node -e "const f='src-tauri/tauri.conf.json';const c=require('./'+f);c.version='$VERSION';require('fs').writeFileSync(f, JSON.stringify(c,null,2)+'\n')"
+
       - name: Build Tauri bundle
         run: npm run tauri build -- --target ${{ matrix.target }}
+
+      - name: Give the installer a fixed name
+        shell: bash
+        run: |
+          mkdir -p out
+          cp ${{ matrix.source }} "out/${{ matrix.asset }}"
+          ls -la out
 
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
-          name: finance-tracker-${{ matrix.name }}
-          path: ${{ matrix.bundle }}
+          name: ${{ matrix.asset }}
+          path: out/${{ matrix.asset }}
           if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: ${{ github.event.inputs.version != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all installers
+        uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+
+      - name: Create release v${{ github.event.inputs.version }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.event.inputs.version }}
+          name: Finance Tracker v${{ github.event.inputs.version }}
+          target_commitish: ${{ github.sha }}
+          make_latest: true
+          body: |
+            Desktop installers for Finance Tracker.
+
+            - **Windows:** FinanceTracker-Windows-Setup.exe
+            - **Mac (M1/M2/M3/M4):** FinanceTracker-macOS-AppleSilicon.dmg
+            - **Mac (Intel):** FinanceTracker-macOS-Intel.dmg
+          files: out/*
