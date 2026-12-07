@@ -187,3 +187,16 @@ html.mobile-ui #pinLockOverlay { z-index: 200 !important; }
 /* Solid tab bar so page text never shows through it */
 html.mobile-ui #app-shell > aside { background: rgba(8, 15, 35, 0.97) !important; backdrop-filter: blur(16px); }
 html.mobile-ui:not(.dark) #app-shell > aside { background: rgba(255, 255, 255, 0.97) !important; }
+
+/* Android/iPhone/iPad, any layout: no window buttons (there is no window to move or close) */
+html.phone-os #win-min-btn, html.phone-os #win-max-btn, html.phone-os #win-close-btn { display: none !important; }
+
+/* Tablets in portrait: keep the content at a comfortable reading width */
+@media (min-width: 700px) {
+    html.mobile-ui #app-shell main > * { max-width: 760px; margin-inline: auto; }
+}
+
+/* Page headers stack (title above filters) at every phone/tablet width, like on phones */
+html.mobile-ui main [id^="tab-"] > div.md\:flex-row:first-of-type,
+html.mobile-ui main [id^="tab-"] > div:first-child.md\:flex-row { flex-direction: column !important; align-items: stretch !important; }
+html.mobile-ui #top-filters-container { width: 100% !important; margin-top: 0 !important; }

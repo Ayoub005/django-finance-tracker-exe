@@ -1,5 +1,6 @@
 // Phone layout switch for Finance Tracker.
-// Turns on for Android/iOS (and for the website demo on narrow screens), never for
+// Turns on for Android/iOS phones and portrait tablets (and for the website demo on
+// narrow screens), never for
 // the Windows/Mac app. All buttons reuse the app's existing ones, so behaviour
 // (sync, stealth, theme, sign-out, quick log) stays exactly the same.
 (function () {
@@ -10,8 +11,14 @@
     const isDesktopApp = "__TAURI_INTERNALS__" in window && !isPhoneOS;
     const root = document.documentElement;
     const narrow = window.matchMedia("(max-width: 760px)");
+    // Phones always get the phone layout. Tablets get it until the screen is wide
+    // enough (1024px, landscape) for the desktop layout.
+    const tabletNarrow = window.matchMedia("(max-width: 1023px)");
 
-    const shouldBeMobile = () => isPhoneOS || (!isDesktopApp && narrow.matches);
+    // Phones and tablets have no window to minimise or close.
+    if (isPhoneOS) root.classList.add("phone-os");
+
+    const shouldBeMobile = () => (isPhoneOS && tabletNarrow.matches) || (!isDesktopApp && narrow.matches);
 
     const ICONS = {
         logo: '<svg width="18" height="18" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M13 7h8m0 0v8m0-8l-8 8-4-4-6 6"/></svg>',
@@ -169,5 +176,5 @@
 
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", apply);
     else apply();
-    narrow.addEventListener ? narrow.addEventListener("change", apply) : narrow.addListener(apply);
+    [narrow, tabletNarrow].forEach((mq) => (mq.addEventListener ? mq.addEventListener("change", apply) : mq.addListener(apply)));
 })();
