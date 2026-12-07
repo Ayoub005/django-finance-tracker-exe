@@ -108,25 +108,29 @@ jobs:
   android:
     name: android
     runs-on: ubuntu-latest
-    env:
-      NDK_VERSION: "27.2.12479018"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Setup Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android NDK and build tools
+      # GitHub's Ubuntu machines already have the Android SDK and NDK installed.
+      - name: Find the Android tools
+        shell: bash
         run: |
-          sdkmanager --install "ndk;${NDK_VERSION}" "build-tools;34.0.0" "platforms;android-34"
-          echo "NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          set -e
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          NDK="${ANDROID_NDK_LATEST_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -n 1)}"
+          TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
+          echo "NDK: $NDK"
+          echo "Build tools: $TOOLS"
+          test -d "$NDK" && test -x "$TOOLS/apksigner"
+          echo "NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "BUILD_TOOLS=$TOOLS" >> "$GITHUB_ENV"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -196,7 +200,7 @@ jobs:
             keytool -genkeypair -v -keystore release.keystore -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 \
               -validity 10000 -storepass "$KEYSTORE_PASSWORD" -keypass "$KEYSTORE_PASSWORD" -dname "CN=Finance Tracker"
           fi
-          TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          TOOLS="$BUILD_TOOLS"
           mkdir -p out
           "$TOOLS/zipalign" -f -p 4 "$UNSIGNED" aligned.apk
           "$TOOLS/apksigner" sign --ks release.keystore --ks-key-alias "$KEY_ALIAS" \
