@@ -23,11 +23,47 @@ import {
   markLedgerSynced,
   reassignLocalExpenseCategory,
   clearLocalDB,
+  pruneExpensesMissingOnServer,
+  pruneTrustVaultMissingOnServer,
+  requeueExpenseAsCreate,
+  requeueLedgerAsCreate,
 } from "./db.js";
 import { LANGUAGES, t, getCurrentLanguage, applyLanguage } from "./i18n.js";
 
-// e.g. const API_BASE = "https://django-finance-tracker-yo0z.onrender.com";
+// The one place the server address is configured (also used by the sign-up screen).
 const API_BASE = "https://django-finance-tracker-yo0z.onrender.com";
+window.FT_API_BASE = API_BASE;
+
+// Escapes user-entered text (notes, names, descriptions…) before it is put into
+// innerHTML, so a "<" in a note can't break the page or run code.
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+window.escapeHtml = escapeHtml;
+
+// True when the request never reached the server (offline, DNS, timeout).
+// Server-side rejections (400/500) are NOT network errors and must not be
+// silently queued for an offline retry that would fail forever.
+function isNetworkError(err) {
+  return err instanceof TypeError || err?.name === "AbortError";
+}
+
+async function readError(res) {
+  try {
+    const data = await res.json();
+    if (data && typeof data === "object") {
+      return data.error || data.detail || Object.entries(data).map(([k, v]) => `${k}: ${[].concat(v).join(" ")}`).join(" · ");
+    }
+    return String(data);
+  } catch {
+    return `Server error (${res.status})`;
+  }
+}
 
 const CURRENCY_SYMBOLS = { CNY: "¥", USD: "$", EUR: "€", MAD: "د.م. ", SGD: "S$" };
 
@@ -285,8 +321,30 @@ document.getElementById("login-form").addEventListener("submit", async (e) => {
       return;
     }
 
+    // Find out who actually signed in (they may have typed their email).
+    let accountName = username;
+    try {
+      const profileRes = await fetch(`${API_BASE}/api/profile/`, { headers: { Authorization: `Token ${data.token}` } });
+      if (profileRes.ok) accountName = (await profileRes.json()).username || username;
+    } catch {
+      /* keep typed name */
+    }
+
+    // If a different account used this computer before (e.g. after a session
+    // expired), wipe its cached data so it can't show up — or be uploaded — here.
+    const previousOwner = localStorage.getItem("db_owner");
+    if (previousOwner && previousOwner.toLowerCase() !== accountName.toLowerCase()) {
+      await clearLocalDB();
+      [
+        "custom_categories", "active_currencies", "default_currency", "monthly_budget",
+        "recurring_bills", "deleted_recurring_bills", "onboarding_done", "prefs_dirty",
+        "avatar_url", "last_sync_time", "app_pin_hash", "pin_attempts", "pin_lockout_until",
+      ].forEach((k) => localStorage.removeItem(k));
+    }
+    localStorage.setItem("db_owner", accountName);
+
     localStorage.setItem("auth_token", data.token);
-    localStorage.setItem("username", username);
+    localStorage.setItem("username", accountName);
     await enterApp(data.token);
   } catch {
     loginError.textContent = "Cannot reach server. First login requires internet.";
@@ -309,7 +367,12 @@ function renderAvatar(username, imageUrl) {
   }
 
   const fullUrl = imageUrl.startsWith("http") ? imageUrl : `${API_BASE}${imageUrl}`;
-  avatarEl.innerHTML = `<img src="${fullUrl}" alt="${initial}" class="w-full h-full object-cover" onerror="this.parentElement.textContent='${initial}'">`;
+  const img = document.createElement("img");
+  img.src = fullUrl;
+  img.alt = initial;
+  img.className = "w-full h-full object-cover";
+  img.onerror = () => { avatarEl.textContent = initial; };
+  avatarEl.replaceChildren(img);
 }
 
 async function enterApp(token) {
@@ -510,14 +573,16 @@ async function syncWithServer(token, options = {}) {
           headers: { Authorization: `Token ${token}`, "Content-Type": "application/json" },
           body: JSON.stringify({ is_deleted: true }),
         }, 15000);
-        if (res.ok || res.status === 404) await markExpenseSynced(item.local_id);
+        if (res.ok) await markExpenseSynced(item.local_id);
+        else if (res.status === 404) await removeLocalExpenseRow(item.local_id); // already gone on server
       } else if (item.sync_status === "pending_restore" && item.server_id) {
         const res = await fetchWithTimeout(`${API_BASE}/api/expenses/${item.server_id}/`, {
           method: "PATCH",
           headers: { Authorization: `Token ${token}`, "Content-Type": "application/json" },
           body: JSON.stringify({ is_deleted: false }),
         }, 15000);
-        if (res.ok || res.status === 404) await markExpenseSynced(item.local_id);
+        if (res.ok) await markExpenseSynced(item.local_id);
+        else if (res.status === 404) await requeueExpenseAsCreate(item.local_id); // re-upload it
       } else if (item.sync_status === "pending_permanent_delete" && item.server_id) {
         const res = await fetchWithTimeout(`${API_BASE}/api/expenses/${item.server_id}/`, {
           method: "DELETE",
@@ -557,14 +622,16 @@ async function syncWithServer(token, options = {}) {
           headers: { Authorization: `Token ${token}`, "Content-Type": "application/json" },
           body: JSON.stringify({ is_deleted: true }),
         }, 15000);
-        if (res.ok || res.status === 404) await markLedgerSynced(item.local_id);
+        if (res.ok) await markLedgerSynced(item.local_id);
+        else if (res.status === 404) await removeLocalLedgerRow(item.local_id);
       } else if (item.sync_status === "pending_restore" && item.server_id) {
         const res = await fetchWithTimeout(`${API_BASE}/api/ledgers/${item.server_id}/`, {
           method: "PATCH",
           headers: { Authorization: `Token ${token}`, "Content-Type": "application/json" },
           body: JSON.stringify({ is_deleted: false }),
         }, 15000);
-        if (res.ok || res.status === 404) await markLedgerSynced(item.local_id);
+        if (res.ok) await markLedgerSynced(item.local_id);
+        else if (res.status === 404) await requeueLedgerAsCreate(item.local_id);
       } else if (item.sync_status === "pending_permanent_delete" && item.server_id) {
         const res = await fetchWithTimeout(`${API_BASE}/api/ledgers/${item.server_id}/`, {
           method: "DELETE",
@@ -579,9 +646,11 @@ async function syncWithServer(token, options = {}) {
 
     // STEP C: Pull latest authoritative data from Django & cache into SQLite
     const [expRes, contactsRes, ledgersRes] = await Promise.all([
-      fetchWithTimeout(`${API_BASE}/api/expenses/`, { headers: { Authorization: `Token ${token}` } }, 15000),
+      // include_deleted=1: also returns recycle-bin rows, so deletes and restores
+      // made on the website show up here too.
+      fetchWithTimeout(`${API_BASE}/api/expenses/?include_deleted=1`, { headers: { Authorization: `Token ${token}` } }, 15000),
       fetchWithTimeout(`${API_BASE}/api/contacts/`, { headers: { Authorization: `Token ${token}` } }, 15000),
-      fetchWithTimeout(`${API_BASE}/api/ledgers/`, { headers: { Authorization: `Token ${token}` } }, 15000),
+      fetchWithTimeout(`${API_BASE}/api/ledgers/?include_deleted=1`, { headers: { Authorization: `Token ${token}` } }, 15000),
     ]);
 
     if (expRes.status === 401) {
@@ -592,12 +661,14 @@ async function syncWithServer(token, options = {}) {
     if (expRes.ok) {
       const serverExpenses = await expRes.json();
       await cacheExpensesFromServer(serverExpenses);
+      await pruneExpensesMissingOnServer(serverExpenses);
     }
 
     if (contactsRes.ok && ledgersRes.ok) {
       const serverContacts = await contactsRes.json();
       const serverLedgers = await ledgersRes.json();
       await cacheTrustVaultFromServer(serverContacts, serverLedgers);
+      await pruneTrustVaultMissingOnServer(serverContacts, serverLedgers);
     }
 
     if (silent) {
@@ -879,11 +950,11 @@ function renderTransactionsTable(expenses, displayCurrency, symbol) {
           : "";
       const projectBadge =
         exp.project && exp.project !== "None"
-          ? `<span class="bg-cyan-50 dark:bg-cyan-950/60 text-cyan-700 dark:text-cyan-400 text-[11px] px-2.5 py-0.5 rounded-full font-semibold border border-cyan-200 dark:border-cyan-800/50">${exp.project}</span>`
+          ? `<span class="bg-cyan-50 dark:bg-cyan-950/60 text-cyan-700 dark:text-cyan-400 text-[11px] px-2.5 py-0.5 rounded-full font-semibold border border-cyan-200 dark:border-cyan-800/50">${escapeHtml(exp.project)}</span>`
           : "";
       const notesText =
         exp.notes && exp.notes !== "None"
-          ? `<span class="text-gray-500 dark:text-gray-400 text-xs italic">${exp.notes}</span>`
+          ? `<span class="text-gray-500 dark:text-gray-400 text-xs italic">${escapeHtml(exp.notes)}</span>`
           : "";
       const receiptBtn = exp.receipt
         ? `<div class="mt-2">
@@ -900,7 +971,7 @@ function renderTransactionsTable(expenses, displayCurrency, symbol) {
           <td class="p-4">
             <div class="flex items-center gap-2 text-gray-900 dark:text-white font-bold">
               <span class="w-2.5 h-2.5 rounded-full flex-shrink-0" style="background:${getCategoryColor(exp.category)}; box-shadow: 0 0 8px ${getCategoryColor(exp.category)};"></span>
-              ${exp.category} ${pendingBadge}
+              ${escapeHtml(exp.category)} ${pendingBadge}
             </div>
             <div class="mt-1 flex flex-wrap items-center gap-2">${projectBadge}${notesText}</div>
             ${receiptBtn}
@@ -936,6 +1007,7 @@ document.getElementById("quickLogForm").addEventListener("submit", async (e) => 
   const amountVal = parseFloat(formData.get("amount")) || 0;
   const currencyVal = formData.get("currency") || "CNY";
   const approxCny = amountVal / (RATES_FROM_CNY[currencyVal] || 1);
+  let saved = true;
 
   const localRecord = {
     amount: amountVal,
@@ -957,18 +1029,29 @@ document.getElementById("quickLogForm").addEventListener("submit", async (e) => 
     });
 
     if (!res.ok) {
-      const errData = await res.json();
-      showToast("Could not save expense: " + JSON.stringify(errData), "error");
+      showToast("Could not save expense: " + (await readError(res)), "error");
+      saved = false;
       return;
     }
 
     const newExpense = await res.json();
     await addLocalExpense(newExpense, "synced", newExpense.id);
     setSyncBadge(t("live_synced"));
-  } catch {
+  } catch (err) {
+    if (!isNetworkError(err)) {
+      console.error("[QuickLog] Unexpected error:", err);
+      showToast("Could not save expense. Please try again.", "error");
+      saved = false;
+      return;
+    }
     await addLocalExpense(localRecord, "pending_create", null);
     await updateOfflineBadge();
   } finally {
+    if (!saved) {
+      submitBtn.textContent = originalText;
+      submitBtn.disabled = false;
+      return;
+    }
     await loadFromLocalSQLite();
     showToast(t("toast_exp_logged"), "success");
     closeModal();
@@ -1060,8 +1143,16 @@ function formatReadableDate(isoDate) {
   });
 }
 
+// For values inside onclick="fn('...')": escape for the JS string, then for the HTML attribute.
 function escapeAttr(str) {
-  return String(str || "").replace(/'/g, "\\'").replace(/"/g, "&quot;");
+  return String(str ?? "")
+    .replace(/\\/g, "\\\\")
+    .replace(/'/g, "\\'")
+    .replace(/\r?\n/g, " ")
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
 }
 
 let activeVaultFilter = "all";
@@ -1387,7 +1478,7 @@ function renderTrustVault(animateNow = true) {
           return `
             <div class="flex items-center justify-between gap-2 py-2 px-2.5 rounded-xl bg-gray-100/70 dark:bg-slate-800/60 text-xs">
               <div class="min-w-0">
-                <div class="font-bold text-gray-800 dark:text-gray-200 truncate">${item.description || t("agreement_word")}</div>
+                <div class="font-bold text-gray-800 dark:text-gray-200 truncate">${item.description ? escapeHtml(item.description) : t("agreement_word")}</div>
                 <div class="text-[10px] text-gray-400 flex items-center gap-2">
                   <span>${formatReadableDate(item.date)}</span>
                   ${item.due_date ? `<span>· ${t("due_on")} ${formatReadableDate(item.due_date)}</span>` : ""}
@@ -1414,7 +1505,7 @@ function renderTrustVault(animateNow = true) {
                   ${g.name.charAt(0).toUpperCase()}
                 </div>
                 <div class="min-w-0">
-                  <h4 class="font-extrabold text-gray-900 dark:text-white text-lg truncate">${g.name}</h4>
+                  <h4 class="font-extrabold text-gray-900 dark:text-white text-lg truncate">${escapeHtml(g.name)}</h4>
                   <p class="text-xs font-semibold text-gray-500 dark:text-gray-400">${g.items.length} ${g.items.length === 1 ? t("record_word") : t("records_word")} · ${t("latest_word")} ${formatReadableDate(latestItem?.date)}</p>
                 </div>
               </div>
@@ -1430,7 +1521,7 @@ function renderTrustVault(animateNow = true) {
                 <div class="vault-card-menu hidden absolute end-0 mt-2 w-52 rounded-2xl bg-white/95 dark:bg-slate-900/95 backdrop-blur-2xl border border-gray-200/80 dark:border-slate-700/80 shadow-2xl p-1.5 z-40">
                   <button type="button" onclick="openNewAgreementForContact('${escapeAttr(g.name)}')"
                     class="w-full text-start px-3 py-2 rounded-xl text-xs font-bold text-gray-700 dark:text-slate-200 hover:bg-cyan-500/15 hover:text-cyan-400 flex items-center gap-2 transition-colors">
-                    <span>＋</span><span>${t("add_record_with")} ${g.name}</span>
+                    <span>＋</span><span>${t("add_record_with")} ${escapeHtml(g.name)}</span>
                   </button>
                   ${
                     latestItem
@@ -1463,7 +1554,7 @@ function renderTrustVault(animateNow = true) {
               ${pendingBadge}
             </div>
 
-            <p class="text-sm text-gray-600 dark:text-gray-300 font-medium line-clamp-2 mb-4">${latestItem?.description || ""}</p>
+            <p class="text-sm text-gray-600 dark:text-gray-300 font-medium line-clamp-2 mb-4">${escapeHtml(latestItem?.description || "")}</p>
 
             <details class="group/hist mb-4">
               <summary class="list-none cursor-pointer inline-flex items-center gap-1.5 text-xs font-extrabold text-cyan-600 dark:text-cyan-400 hover:underline select-none">
@@ -1727,7 +1818,7 @@ function populateVaultContactSuggestions() {
   });
   datalist.innerHTML = [...names]
     .sort((a, b) => a.localeCompare(b))
-    .map((n) => `<option value="${escapeAttr(n)}">`)
+    .map((n) => `<option value="${escapeHtml(n)}">`)
     .join("");
 }
 
@@ -1767,7 +1858,7 @@ async function getOrCreateContactId(contactName, token) {
     body: JSON.stringify({ name: contactName }),
   });
 
-  if (!res.ok) throw new Error("Failed to create contact");
+  if (!res.ok) throw new Error("Could not create contact: " + (await readError(res)));
   const created = await res.json();
   allContacts.push(created);
   return created.id;
@@ -1799,7 +1890,8 @@ document.getElementById("ledgerForm").addEventListener("submit", async (e) => {
     formData.append("amount", amountInCny);
     formData.append("date", date);
     formData.append("description", description);
-    if (dueDate) formData.append("due_date", dueDate);
+    // Send an empty value when editing so a removed due date is cleared on the server.
+    if (dueDate || ledgerId) formData.append("due_date", dueDate || "");
 
     const receiptInput = document.getElementById("ledger_receipt");
     if (receiptInput && receiptInput.files.length > 0) {
@@ -1816,16 +1908,18 @@ document.getElementById("ledgerForm").addEventListener("submit", async (e) => {
     });
 
     if (!res.ok) {
-      const err = await res.json();
-      showToast("Could not save agreement: " + JSON.stringify(err), "error");
+      showToast("Could not save agreement: " + (await readError(res)), "error");
       return;
     }
 
     toggleLedgerModal(false);
     await syncWithServer(token);
     showToast(ledgerId ? t("toast_agr_updated") : t("toast_agr_saved"), "success");
-  } catch {
-    if (ledgerId) {
+  } catch (err) {
+    if (!isNetworkError(err)) {
+      console.error("[Ledger] Unexpected error:", err);
+      showToast("Could not save agreement. Please try again.", "error");
+    } else if (ledgerId) {
       showToast("Editing a synced agreement requires internet", "error");
     } else {
       await addLocalLedger(
@@ -2090,15 +2184,19 @@ document.getElementById("settleForm")?.addEventListener("submit", async (e) => {
     });
 
     if (!res.ok) {
-      const err = await res.json();
-      showToast("Could not record settlement: " + JSON.stringify(err), "error");
+      showToast("Could not record settlement: " + (await readError(res)), "error");
       return;
     }
 
     toggleSettleModal(false);
     await syncWithServer(token);
     showToast(`Settled ${CURRENCY_SYMBOLS[selectedCurr] || ""}${rawAmt.toFixed(2)} with ${contactName}`, "success");
-  } catch {
+  } catch (err) {
+    if (!isNetworkError(err)) {
+      console.error("[Settle] Unexpected error:", err);
+      showToast("Could not record settlement. Please try again.", "error");
+      return;
+    }
     await addLocalLedger(
       {
         contact_name: contactName,
@@ -2156,7 +2254,7 @@ function renderRecycleBin() {
             <td class="p-4 font-bold text-gray-900 dark:text-white">
               <span class="inline-flex items-center gap-2">
                 <span class="w-2.5 h-2.5 rounded-full flex-shrink-0" style="background:${getCategoryColor(exp.category)}; box-shadow: 0 0 8px ${getCategoryColor(exp.category)};"></span>
-                ${exp.category}
+                ${escapeHtml(exp.category)}
               </span>
             </td>
             <td class="p-4 text-center">${receiptCell}</td>
@@ -2201,7 +2299,7 @@ function renderRecycleBin() {
           <tr class="border-b border-gray-100 dark:border-slate-800/60 hover:bg-gray-50/50 dark:hover:bg-slate-800/50 transition-colors text-gray-700 dark:text-gray-300">
             <td class="p-4 whitespace-nowrap">${ledger.date}</td>
             <td class="p-4">
-              <div class="font-bold text-gray-900 dark:text-white">${contactName}</div>
+              <div class="font-bold text-gray-900 dark:text-white">${escapeHtml(contactName)}</div>
               <div class="text-xs text-gray-500 dark:text-gray-400">
                 ${isLent ? t("you_lent_money") : t("you_borrowed_money")}
               </div>
@@ -2240,8 +2338,8 @@ function renderRecycleBin() {
                 <span class="px-2.5 py-1 rounded-lg bg-cyan-500/15 text-cyan-400 text-xs font-extrabold">${t("day_word")} ${b.day}</span>
               </td>
               <td class="p-4">
-                <div class="font-bold text-gray-900 dark:text-white">${b.title}</div>
-                <div class="text-xs text-gray-500 dark:text-gray-400">${b.category}</div>
+                <div class="font-bold text-gray-900 dark:text-white">${escapeHtml(b.title)}</div>
+                <div class="text-xs text-gray-500 dark:text-gray-400">${escapeHtml(b.category)}</div>
               </td>
               <td class="p-4 font-bold text-lg text-emerald-600 dark:text-emerald-400">
                 <span class="stealth-blur">${sym}${Number(b.amount).toFixed(2)}</span> <span class="text-xs text-gray-400 dark:text-slate-500 font-medium">${b.currency}</span>
@@ -3097,7 +3195,7 @@ function renderCommandList(query) {
       <div data-cmd-selectable="true" id="cmd-quick-agreement" class="px-3.5 py-3 rounded-xl border ${boxStyle} flex items-center justify-between gap-3 ${hasValidAmt ? "cursor-pointer" : "opacity-85"}">
         <div class="min-w-0">
           <div class="font-extrabold text-sm truncate" dir="ltr">${parts[0]} ${parts[1] || "&lt;amt&gt;"} ${parts[2] || "&lt;name&gt;"} ${parts.slice(3).join(" ")}</div>
-          <div class="text-[11px] opacity-80 mt-0.5">${hasValidAmt ? `${isLent ? "+" : "-"}${sym}${amt} ${curr} · ${name} · ${desc}` : t("cmd_syntax_vault")}</div>
+          <div class="text-[11px] opacity-80 mt-0.5">${hasValidAmt ? `${isLent ? "+" : "-"}${sym}${amt} ${curr} · ${escapeHtml(name)} · ${escapeHtml(desc)}` : t("cmd_syntax_vault")}</div>
         </div>
         <span class="text-[11px] font-extrabold px-2 py-0.5 rounded bg-white/10 flex-shrink-0">${hasValidAmt ? "Enter" : "Syntax"}</span>
       </div>`;
@@ -3366,7 +3464,7 @@ function showToast(message, type = "info", action = null) {
 
   toast.innerHTML = `
     <span style="width: 8px; height: 8px; border-radius: 9999px; flex-shrink: 0; background: ${dotColors[type] || dotColors.info}; box-shadow: 0 0 10px ${dotColors[type] || dotColors.info};"></span>
-    <span>${message}</span>
+    <span>${escapeHtml(message)}</span>
   `;
 
   const dismiss = () => {
@@ -3645,7 +3743,7 @@ function renderCategoryChips(listId, countId) {
       (c) => `
       <span class="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-bold bg-gray-100/80 dark:bg-slate-800/80 border border-gray-200/70 dark:border-slate-700/70 text-gray-800 dark:text-gray-200">
         <span class="w-2.5 h-2.5 rounded-full flex-shrink-0" style="background:${c.color}; box-shadow: 0 0 8px ${c.color};"></span>
-        <span>${c.name}</span>
+        <span>${escapeHtml(c.name)}</span>
         <button type="button" data-edit-idx="${c.idx}" title="Rename or recolor" class="ml-1 text-gray-400 hover:text-cyan-400 transition-colors">✎</button>
         <button type="button" data-remove-idx="${c.idx}" title="Remove" class="text-gray-400 hover:text-rose-500 transition-colors font-black">&times;</button>
       </span>`
@@ -3695,7 +3793,7 @@ function syncCategoryDropdown() {
 
   const cats = getCategories();
   const prevVal = select.value;
-  select.innerHTML = cats.map((c) => `<option value="${escapeAttr(c.name)}">${c.name}</option>`).join("");
+  select.innerHTML = cats.map((c) => `<option value="${escapeHtml(c.name)}">${escapeHtml(c.name)}</option>`).join("");
   if (cats.some((c) => c.name === prevVal)) select.value = prevVal;
 
   const wrapper = select.parentElement;
@@ -5086,7 +5184,7 @@ function renderRecurringBills() {
   if (catSelect) {
     const cats = getCategories();
     const prev = catSelect.value;
-    catSelect.innerHTML = cats.map((c) => `<option value="${c.name}">${c.name}</option>`).join("");
+    catSelect.innerHTML = cats.map((c) => `<option value="${escapeHtml(c.name)}">${escapeHtml(c.name)}</option>`).join("");
     if (prev && cats.some((c) => c.name === prev)) catSelect.value = prev;
     refreshMagicSelect(catSelect);
   }
@@ -5111,8 +5209,8 @@ function renderRecurringBills() {
           <div class="flex items-center gap-3">
             <span class="px-2.5 py-1 rounded-lg bg-cyan-500/15 text-cyan-400 text-[11px] font-extrabold">${t("day_word")} ${b.day}</span>
             <div>
-              <div class="text-xs font-extrabold text-gray-900 dark:text-white">${b.title}</div>
-              <div class="text-[11px] text-gray-500 dark:text-slate-400">${b.category} · ${loggedThisMonth ? `<span class="text-emerald-400 font-bold">${t("logged_this_month")}</span>` : t("scheduled_label")}</div>
+              <div class="text-xs font-extrabold text-gray-900 dark:text-white">${escapeHtml(b.title)}</div>
+              <div class="text-[11px] text-gray-500 dark:text-slate-400">${escapeHtml(b.category)} · ${loggedThisMonth ? `<span class="text-emerald-400 font-bold">${t("logged_this_month")}</span>` : t("scheduled_label")}</div>
             </div>
           </div>
           <div class="flex items-center gap-3">
@@ -5937,7 +6035,7 @@ function initCurrenciesAndOnboarding() {
 
 // ==================== ANIMATED AUTH STAGE (CANVAS + SIGN UP + 6-SQUARE OTP + RESET) ====================
 (function initAuthExperience() {
-    const AUTH_API_BASE = "https://django-finance-tracker-yo0z.onrender.com/api";
+    const AUTH_API_BASE = `${API_BASE}/api`;
     const loginView = document.getElementById("login-view");
     const canvas = document.getElementById("auth-canvas");
     const glow = document.getElementById("auth-ambient-glow");

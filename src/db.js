@@ -113,6 +113,32 @@ export async function cacheExpensesFromServer(serverExpenses) {
   }
 }
 
+// Removes rows that were synced before but no longer exist on the server
+// (permanently deleted on the website or another device). Rows with local changes
+// that haven't been pushed yet are never touched.
+async function pruneMissing(table, serverRows) {
+  const ids = serverRows.map((r) => Number(r.id)).filter((n) => Number.isFinite(n));
+  if (ids.length === 0) {
+    await execute(`DELETE FROM ${table} WHERE server_id IS NOT NULL AND sync_status = 'synced'`);
+    return;
+  }
+  const placeholders = ids.map((_, i) => `$${i + 1}`).join(", ");
+  await execute(
+    `DELETE FROM ${table}
+     WHERE server_id IS NOT NULL AND sync_status = 'synced' AND server_id NOT IN (${placeholders})`,
+    ids
+  );
+}
+
+export async function pruneExpensesMissingOnServer(serverExpenses) {
+  await pruneMissing("expenses", serverExpenses);
+}
+
+export async function pruneTrustVaultMissingOnServer(serverContacts, serverLedgers) {
+  await pruneMissing("ledgers", serverLedgers);
+  await pruneMissing("contacts", serverContacts);
+}
+
 export async function getLocalExpenses() {
   const rows = await select(
     `SELECT * FROM expenses WHERE is_deleted = 0 ORDER BY date DESC, local_id DESC`
@@ -196,6 +222,15 @@ export async function removeLocalExpenseRow(localId) {
 export async function getPendingExpenses() {
   return select(
     `SELECT * FROM expenses WHERE sync_status != 'synced' AND NOT (sync_status = 'pending_create' AND is_deleted = 1)`
+  );
+}
+
+// The server no longer has this row, but the user wants it back (restore).
+// Upload it again as a brand-new record instead of losing it.
+export async function requeueExpenseAsCreate(localId) {
+  await execute(
+    `UPDATE expenses SET server_id = NULL, is_deleted = 0, sync_status = 'pending_create' WHERE local_id = $1`,
+    [localId]
   );
 }
 
@@ -355,6 +390,13 @@ export async function removeLocalLedgerRow(localId) {
 export async function getPendingLedgers() {
   return select(
     `SELECT * FROM ledgers WHERE sync_status != 'synced' AND NOT (sync_status = 'pending_create' AND is_deleted = 1)`
+  );
+}
+
+export async function requeueLedgerAsCreate(localId) {
+  await execute(
+    `UPDATE ledgers SET server_id = NULL, is_deleted = 0, sync_status = 'pending_create' WHERE local_id = $1`,
+    [localId]
   );
 }
 

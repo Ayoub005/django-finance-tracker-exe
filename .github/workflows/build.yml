@@ -1,0 +1,70 @@
+name: Build desktop app
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundle: |
+              src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+              src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+          - name: macos-apple-silicon
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bundle: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+          - name: macos-intel
+            os: macos-latest
+            target: x86_64-apple-darwin
+            bundle: src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: ${{ matrix.target }}
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Check JavaScript syntax
+        run: |
+          node --check src/main.js
+          node --check src/db.js
+          node --check src/i18n.js
+
+      - name: Build Tauri bundle
+        run: npm run tauri build -- --target ${{ matrix.target }}
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: finance-tracker-${{ matrix.name }}
+          path: ${{ matrix.bundle }}
+          if-no-files-found: error
