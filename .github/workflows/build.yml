@@ -1,11 +1,16 @@
 name: Build desktop app
 
-# - Every push to main: builds the installers and keeps them as workflow artifacts.
+# Builds the Windows and Mac installers and the Android APK.
+# - Every push to main (and every pull request): builds everything and keeps the files as workflow artifacts.
 # - "Run workflow" (Actions tab) with a version like 1.0.1: builds AND publishes a
 #   GitHub Release. The website's Download page always links to the latest release.
 
 on:
   push:
+    branches:
+      - main
+  # Pull requests into main are built too, so problems show up before merging.
+  pull_request:
     branches:
       - main
   workflow_dispatch:
@@ -71,6 +76,7 @@ jobs:
           node --check src/main.js
           node --check src/db.js
           node --check src/i18n.js
+          node --check src/mobile.js
 
       - name: Run database tests
         run: npm test
@@ -99,9 +105,121 @@ jobs:
           path: out/${{ matrix.asset }}
           if-no-files-found: error
 
+  android:
+    name: android
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # GitHub's Ubuntu machines already have the Android SDK and NDK installed.
+      - name: Find the Android tools
+        shell: bash
+        run: |
+          set -e
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          NDK="${ANDROID_NDK_LATEST_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -n 1)}"
+          TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
+          echo "NDK: $NDK"
+          echo "Build tools: $TOOLS"
+          test -d "$NDK" && test -x "$TOOLS/apksigner"
+          echo "NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "BUILD_TOOLS=$TOOLS" >> "$GITHUB_ENV"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust (Android targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: android
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Check JavaScript syntax
+        run: |
+          node --check src/main.js
+          node --check src/db.js
+          node --check src/i18n.js
+          node --check src/mobile.js
+
+      - name: Run database tests
+        run: npm test
+
+      - name: Set app version from the release input
+        if: ${{ github.event.inputs.version != '' }}
+        shell: bash
+        run: |
+          VERSION="${{ github.event.inputs.version }}"
+          node -e "const f='src-tauri/tauri.conf.json';const c=require('./'+f);c.version='$VERSION';require('fs').writeFileSync(f, JSON.stringify(c,null,2)+'\n')"
+
+      - name: Create the Android project
+        run: |
+          npx tauri android init --ci
+          npx tauri icon src-tauri/icons/icon.png
+
+      - name: Build the APK (phones with 64-bit and 32-bit ARM chips)
+        run: npx tauri android build --apk --target aarch64 armv7
+
+      # The APK must be signed before a phone will install it.
+      # Best: add a permanent key as repository secrets (see README, "Android signing key").
+      # Without them a temporary key is made, and phones must uninstall the old version before updating.
+      - name: Sign the APK
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -e
+          UNSIGNED=$(find src-tauri/gen/android/app/build/outputs/apk -name "*release*.apk" | head -n 1)
+          echo "Built: $UNSIGNED"
+          test -n "$UNSIGNED"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > release.keystore
+          else
+            echo "::warning::No Android signing key in repository secrets. Using a temporary key: people must uninstall the old app before installing this version."
+            KEYSTORE_PASSWORD=temporary-$(date +%s)
+            KEY_ALIAS=financetracker
+            keytool -genkeypair -v -keystore release.keystore -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass "$KEYSTORE_PASSWORD" -keypass "$KEYSTORE_PASSWORD" -dname "CN=Finance Tracker"
+          fi
+          TOOLS="$BUILD_TOOLS"
+          mkdir -p out
+          "$TOOLS/zipalign" -f -p 4 "$UNSIGNED" aligned.apk
+          "$TOOLS/apksigner" sign --ks release.keystore --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:$KEYSTORE_PASSWORD" --key-pass "pass:$KEYSTORE_PASSWORD" \
+            --out out/FinanceTracker-Android.apk aligned.apk
+          "$TOOLS/apksigner" verify out/FinanceTracker-Android.apk
+          rm -f release.keystore aligned.apk
+          ls -la out
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: FinanceTracker-Android.apk
+          path: out/FinanceTracker-Android.apk
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, android]
     if: ${{ github.event.inputs.version != '' }}
     runs-on: ubuntu-latest
     steps:
@@ -119,9 +237,10 @@ jobs:
           target_commitish: ${{ github.sha }}
           make_latest: true
           body: |
-            Desktop installers for Finance Tracker.
+            Finance Tracker apps.
 
             - **Windows:** FinanceTracker-Windows-Setup.exe
             - **Mac (M1/M2/M3/M4):** FinanceTracker-macOS-AppleSilicon.dmg
             - **Mac (Intel):** FinanceTracker-macOS-Intel.dmg
+            - **Android phones:** FinanceTracker-Android.apk
           files: out/*
